@@ -1,0 +1,165 @@
+# =========================
+# Neural Collaborative Filtering (NCF)
+# =========================
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import pandas as pd
+import numpy as np
+from sklearn.model_selection import train_test_split
+
+# =========================
+# 1. Load Dataset
+# =========================
+# Dataset format: userId, movieId, rating
+data = pd.read_csv("ratings.csv")
+
+# Map user and item IDs to continuous indices
+user_ids = data['userId'].unique()
+item_ids = data['movieId'].unique()
+
+user_map = {id: i for i, id in enumerate(user_ids)}
+item_map = {id: i for i, id in enumerate(item_ids)}
+
+data['user'] = data['userId'].map(user_map)
+data['item'] = data['movieId'].map(item_map)
+
+# Normalize ratings (0–1)
+data['rating'] = data['rating'] / data['rating'].max()
+
+# Train-test split
+train, test = train_test_split(data, test_size=0.2, random_state=42)
+
+# =========================
+# 2. Dataset Class
+# =========================
+class NCFDataset(torch.utils.data.Dataset):
+    def __init__(self, df):
+        self.users = torch.tensor(df['user'].values, dtype=torch.long)
+        self.items = torch.tensor(df['item'].values, dtype=torch.long)
+        self.ratings = torch.tensor(df['rating'].values, dtype=torch.float32)
+
+    def __len__(self):
+        return len(self.users)
+
+    def __getitem__(self, idx):
+        return self.users[idx], self.items[idx], self.ratings[idx]
+
+# =========================
+# 3. NCF Model (NeuMF)
+# =========================
+class NCF(nn.Module):
+    def __init__(self, num_users, num_items, embed_dim=32):
+        super(NCF, self).__init__()
+
+        # GMF embeddings
+        self.user_gmf = nn.Embedding(num_users, embed_dim)
+        self.item_gmf = nn.Embedding(num_items, embed_dim)
+
+        # MLP embeddings
+        self.user_mlp = nn.Embedding(num_users, embed_dim)
+        self.item_mlp = nn.Embedding(num_items, embed_dim)
+
+        # MLP layers
+        self.fc1 = nn.Linear(embed_dim * 2, 128)
+        self.fc2 = nn.Linear(128, 64)
+        self.fc3 = nn.Linear(64, 32)
+
+        # Output layer
+        self.output = nn.Linear(embed_dim + 32, 1)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, user, item):
+        # GMF
+        gmf = self.user_gmf(user) * self.item_gmf(item)
+
+        # MLP
+        mlp = torch.cat([self.user_mlp(user), self.item_mlp(item)], dim=-1)
+        mlp = torch.relu(self.fc1(mlp))
+        mlp = torch.relu(self.fc2(mlp))
+        mlp = torch.relu(self.fc3(mlp))
+
+        # Combine
+        concat = torch.cat([gmf, mlp], dim=-1)
+        out = self.output(concat)
+
+        return self.sigmoid(out).squeeze()
+
+# =========================
+# 4. Prepare Data
+# =========================
+batch_size = 256
+
+train_dataset = NCFDataset(train)
+test_dataset = NCFDataset(test)
+
+train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=batch_size)
+
+num_users = data['user'].nunique()
+num_items = data['item'].nunique()
+
+# =========================
+# 5. Initialize Model
+# =========================
+model = NCF(num_users, num_items)
+criterion = nn.MSELoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+# =========================
+# 6. Training
+# =========================
+epochs = 10
+
+for epoch in range(epochs):
+    model.train()
+    total_loss = 0
+
+    for users, items, ratings in train_loader:
+        optimizer.zero_grad()
+
+        predictions = model(users, items)
+        loss = criterion(predictions, ratings)
+
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item()
+
+    print(f"Epoch {epoch+1}, Loss: {total_loss:.4f}")
+
+# =========================
+# 7. Evaluation (RMSE)
+# =========================
+model.eval()
+preds, actuals = [], []
+
+with torch.no_grad():
+    for users, items, ratings in test_loader:
+        predictions = model(users, items)
+        preds.extend(predictions.numpy())
+        actuals.extend(ratings.numpy())
+
+preds = np.array(preds)
+actuals = np.array(actuals)
+
+rmse = np.sqrt(np.mean((preds - actuals) ** 2))
+print("\nFinal RMSE:", rmse)
+
+# =========================
+# 8. Prediction Function
+# =========================
+def predict(user_id, item_id):
+    model.eval()
+
+    user = torch.tensor([user_map[user_id]])
+    item = torch.tensor([item_map[item_id]])
+
+    with torch.no_grad():
+        prediction = model(user, item).item()
+
+    return prediction
+
+# Example prediction
+print("\nSample Prediction:", predict(data['userId'].iloc[0], data['movieId'].iloc[0]))
